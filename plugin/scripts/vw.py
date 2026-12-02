@@ -4030,6 +4030,8 @@ def cmd_delivery(a):
             relinked = None
             if a.originals:   # design/115 H4: the relink check first; its corrected timeline is the one imported
                 import csv
+                if not (ws / 'edit' / 'Relink-list.csv').exists():   # review of 2 Dec 2026: this was a raw error
+                    emit({'action': 'refused', 'message': 'The edit folder has no Relink-list.csv, so the originals cannot be checked. Run `vw delivery download` again, or run `vw delivery open` without --originals and relink by hand.'}, 2)
                 with (ws / 'edit' / 'Relink-list.csv').open(encoding='utf-8', newline='') as fh:
                     rows = list(csv.DictReader(fh))
                 try:
@@ -4043,14 +4045,19 @@ def cmd_delivery(a):
             try:
                 report = resolve_bridge.studio_import(resolve_bridge.adapter(), ws / 'edit', manifest, m['code'], timeline=relinked)
             except (SystemExit, Exception) as exc:   # Resolve not running, scripting off, or an import failure: the free route still works
-                emit({'open': handoff.free_route_text(m['code']), 'studio_error': str(exc)}, 0, f'Resolve did not take the import by scripting ({exc}): it is the free edition, or it is not running, or external scripting is off (Preferences > System > General > External scripting using: Local). ' + handoff.free_route_text(m['code']))
+                emit({**({} if isinstance(exc, resolve_bridge.AfterImport) else {'open': handoff.free_route_text(m['code'])}), 'studio_error': resolve_bridge.plain(exc)}, 0, resolve_bridge.refused(exc, m['code']))   # after the import: no steps to import by hand
             report = _kept_timeline(m, report)
             kept = ' The timeline file is kept on the server too.' if isinstance(report.get('drt'), dict) else ' The timeline file could not be uploaded: the delivery record will hold no Resolve timeline file; the hand-over goes on.'
             write(base + '/resolve/reserve', {'machine': machine_id(), 'authorization': 'Resolve Studio import by the plugin'})
             write(base + '/resolve/mark', {'machine': machine_id(), 'state': 'dispatched'})
             led = write(base + '/resolve/mark', {'machine': machine_id(), 'state': 'reported', 'report': {'route': 'studio', 'timeline_verified': report['drt_verified'], **report}})
-            emit({'report': report, 'ledger': led}, 0, (f"Imported into Resolve Studio: {report['readback_events']} cuts read back, 0 frames off; .drp and .drt in Timeline/.{kept} Next: `vw delivery zip`." if report['drt_verified']
-                                                        else f"Imported, but the readback differs from the plan in {len(report['differences'])} place(s): " + '; '.join(f"cut {d['cut']} {d['field']} {d['timeline']} vs {d['plan']}" for d in report['differences'][:5]) + '. Tell the builder.'))
+            named = '' if report.get('project', m['code']) == m['code'] else f" It is in the Resolve project `{report['project']}`: a project named {m['code']} was open in Resolve (the editor's own, or the one an earlier try of this step left open), and it was left as it is."
+            emit({'report': report, 'ledger': led}, 0, (f"Imported into Resolve Studio: {report['readback_events']} cuts read back, 0 frames off; {'.drp and .drt in Timeline/.' if report.get('drp') else '.drt in Timeline/; Resolve did not export the project file (.drp), and the hand-over goes on without it.'}{named}{kept} Next: `vw delivery zip`." if report['drt_verified']
+                                                        else f"Imported, but the readback differs from the plan in {len(report['differences'])} place(s): " + '; '.join(f"cut {d['cut']} {d['field']} {d['timeline']} vs {d['plan']}" for d in report['differences'][:5])
+                                                        + '. The timeline is in Resolve, but the step is not counted as done, and the next commands will be refused until it is closed. '
+                                                        + 'To go on: first `vw delivery resolve --close --note "the readback differs"`. Then, in Resolve, play the start, the middle and the end of the timeline '
+                                                        + 'next to Approved-film.mp4. If they match, run `vw delivery confirm --quote "<their words>"`. If they do not match, stop and tell the builder what differs.'))   # review of 2 Dec 2026: this ended on "Tell the builder." with no way forward
+
         emit({'open': handoff.free_route_text(m['code'])}, 0, handoff.free_route_text(m['code']))
     if a.what == 'relink-check':   # design/107 §6
         if not a.originals:
@@ -4177,6 +4184,8 @@ def cmd_film(a):
         emit({'action': 'refused', 'message': "Ask the operator, then pass their own words with --quote."}, 2)
     value = ' '.join(a.value)
     body = {'key': a.key, 'value': value, 'quote': a.quote}
+    if getattr(a, 'anyway', False):
+        body['anyway'] = True
     if a.key == 'shape':
         body.update(video=a.video, fps=a.fps)
     emit(write(f"/api/runs/{m['run_id']}/film", body))
@@ -4461,7 +4470,28 @@ def _overlays_shown(m, out):
         say += ' Could not be drawn: ' + '; '.join(f'{k}: {v}' for k, v in out['failed'].items()) + '.'
     say += (' The package waits for: ' + '; '.join(out['open']) + '.') if out.get('open') else " The overlays are settled: the editor's package can be made (`vw delivery bundle`)."
     emit({**out, 'show_files': files}, 0, say + ' Show each waiting overlay with its picture and its facts; say no judgment of your own. The operator answers Approve, Change (their words, or a marked picture), '
-         'Remove, or "Approve all as shown": `vw overlays approve|remove O01`, `vw overlays change O01 --file <row.json>`, `vw overlays approve-all`, each with --quote.')
+         'Remove, or "Approve all as shown": `vw overlays approve|remove O01`, `vw overlays change O01 --file <row.json>`, `vw overlays approve-all`, each with --quote. '
+         'One at a time, as a card with buttons: `vw overlays next` (the usual way to review; this list is the overview).')
+
+
+def _overlay_card(m, out):
+    """Overlay review by card (SK, 2 Dec 2026): the one waiting overlay, its picture saved beside the chat, its buttons and the change choices."""
+    said = (out.get('said') or '').strip()
+    item = out.get('item')
+    if not item:
+        emit({**out, 'show_files': []}, 0, ' '.join(x for x in (said, out.get('say') or '') if x))
+    files = [_download(m, f['key'], f"work/chat/{f['name']}") for f in item.get('show') or []]
+    rid, ch = item['id'], item['change']
+    names = lambda part: ', '.join(str(x) for x in part['buttons']) + (f" (buttons); typed by name: {', '.join(part['others'])}" if part.get('others') else '')
+    emit({**out, 'show_files': files}, 0, ' '.join(x for x in (
+        said, f"Show the operator this one card, with its picture{'' if files else ' (none: the card says why)'} and its `text` lines as facts, no judgment of your own: \"{item['question']}\"",
+        f"Buttons: {', '.join(b['label'] for b in item['buttons'])}.",
+        f"Record the answer with the operator's words: `vw overlays answer {rid} --choice approve --quote \"<their words>\"` (or remove; `vw overlays answer --choice approve-rest --quote` for all the rest). "
+        'Each answer returns the next card: show it at once.',
+        f"On Change, ask on a second card: \"{ch['question']}\" Buttons: {', '.join(b['label'] for b in ch['buttons'])}.",
+        f"Place: {names(ch['place'])}. Size: {names(ch['size'])}. Record with `vw overlays answer {rid} --choice place --value \"<place>\" --quote \"<their words>\"` (or --choice size).",
+        f"Font: {ch['font'].get('note') or f'run `vw overlays fonts {rid}` and show its picture; record with --choice font --value <name>.'}",
+        f"Something else (the words, the moment, the card and its opacity, the motion): take the operator's words and write the overlay whole again, `vw overlays change {rid} --file <row file> --quote`.") if x))
 
 
 def cmd_overlays(a):
@@ -4469,6 +4499,20 @@ def cmd_overlays(a):
     defaults); `--answer defaults|change|none [--kinds a,b] [--look '<json>'] --quote` records the answer. `vw overlays list --file <list.json>` records the
     assistant's list; `vw overlays show` shows it with the pictures; `vw overlays approve|remove|change O01`, `vw overlays approve-all` record the operator's word."""
     m = active()
+    if a.what == 'next':
+        return _overlay_card(m, call('GET', f"/api/runs/{m['run_id']}/overlays/next", wait=120))
+    if a.what == 'answer':
+        if not (a.quote or '').strip():
+            emit({'action': 'refused', 'message': "Ask the operator, then pass their own words with --quote."}, 2)
+        if not a.choice:
+            emit({'action': 'refused', 'message': 'Name the answer with --choice approve|remove|approve-rest|place|size|font (place, size and font with --value).'}, 2)
+        body = {**({'overlay': a.overlay} if a.overlay else {}), 'choice': a.choice, **({'value': a.value} if a.value else {}), 'quote': a.quote}
+        return _overlay_card(m, write(f"/api/runs/{m['run_id']}/overlays/answer", body, wait=120))
+    if a.what == 'fonts':
+        out = call('GET', f"/api/runs/{m['run_id']}/overlays/fonts" + (f'?overlay={a.overlay}' if a.overlay else ''), wait=120)
+        files = [_download(m, out['picture'], 'work/chat/overlay-fonts.png')] if out.get('picture') else []
+        emit({**out, 'show_files': files}, 0, (f'File to show: {files[0]}. ' if files else (out.get('note') or '') + ' ') + f"The fonts this overlay can use: {', '.join(out['fonts'])}. "
+             + (f'Record the choice with `vw overlays answer {a.overlay} --choice font --value "<name>" --quote "<their words>"`.' if a.overlay else 'A font from outside the application cannot be used.'))
     if a.what == 'show':
         return _overlays_shown(m, call('GET', f"/api/runs/{m['run_id']}/overlays", wait=120))
     if a.what == 'list':
@@ -4498,7 +4542,9 @@ def cmd_overlays(a):
                 path = folder / f"overlay-card-{c['id']}.jpg"
                 path.write_bytes(_b64.b64decode(data))
                 shown.append(str(path))
-        emit({**out, 'show_files': shown}, 0, 'Show the operator this one card: the kinds, the sample pictures of the cards, the motions in words, the fonts, the defaults. '
+        if out.get('font_picture'):   # SK, 2 Dec 2026: the fonts as a picture (a server from before sends none)
+            shown.append(_download(m, out['font_picture'], 'work/chat/overlay-fonts.png'))
+        emit({**out, 'show_files': shown}, 0, 'Show the operator this one card: the kinds, the sample pictures of the cards, the motions in words, the fonts (with their picture, when one is among the files), the defaults. '
              'Everything on it is a suggestion; the operator decides. A reference picture of their own card: read it and write its settings in --look. '
              'Record their answer with `vw overlays start --answer defaults|change|none --quote "<their words>"`.')
     if not (a.quote or '').strip():
@@ -4704,7 +4750,7 @@ def build_parser():
     s.add_argument('--show', action='store_true'); s.set_defaults(fn=cmd_log)
     s = sub.add_parser('library', help='the brand-generic library (design/147): show, mark, unmark, remark'); s.add_argument('what', choices=['show', 'mark', 'unmark', 'remark'])
     s.add_argument('--generic', help='mark: the clip names to mark brand-generic, comma-separated; empty for none'); s.add_argument('--clip'); s.add_argument('--quote'); s.set_defaults(fn=cmd_library)
-    s = sub.add_parser('overlays', help='the text overlays (28 Nov 2026): the start card and its answer'); s.add_argument('what', choices=['start', 'list', 'show', 'approve', 'remove', 'change', 'approve-all']); s.add_argument('overlay', nargs='?'); s.add_argument('--file')
+    s = sub.add_parser('overlays', help='the text overlays (28 Nov 2026): the start card and its answer'); s.add_argument('what', choices=['start', 'list', 'show', 'next', 'answer', 'fonts', 'approve', 'remove', 'change', 'approve-all']); s.add_argument('overlay', nargs='?'); s.add_argument('--file'); s.add_argument('--choice'); s.add_argument('--value')
     s.add_argument('--answer', choices=['defaults', 'change', 'none']); s.add_argument('--kinds'); s.add_argument('--look'); s.add_argument('--quote'); s.set_defaults(fn=cmd_overlays)
     s = sub.add_parser('mascot', help='the mascot (1 Dec 2026): a client\'s character at chosen moments, after the text overlays'); s.add_argument('what', choices=['start', 'library', 'add', 'clip', 'list', 'show', 'new', 'approve', 'remove', 'change']); s.add_argument('item', nargs='?'); s.add_argument('--file')
     s.add_argument('--pose'); s.add_argument('--approve-pose', dest='approve_pose', action='store_true'); s.add_argument('--video')
@@ -4715,10 +4761,14 @@ def build_parser():
                           ('shape', "the film's shape, then the AI video shape, from the clip count (design/139 R1); with no value: the count and the recommendation"),
                           ('colours', 'the colours the operator prefers when the client card has none, or "no preference" (design/139 R3)'),
                           ('font', "the film's one font; with no value: the fonts that fit its motion style and hold its language, the first to recommend (design/139 R13, design/179)"),
-                          ('motion-style', "the film's motion style, recommended from its category; with no value: the styles, the first to recommend (design/179)")):
+                          ('motion-style', "the film's motion style, recommended from its category; with no value: the styles, the first to recommend (design/179)"),
+                          ('icons', "the film's one icon style, to change it after the server's card asked it: line, filled or illustrated, then the main colour, the accent and the "
+                                    "background as #RRGGBB (the style alone keeps the colours)")):
         s = sub.add_parser(key, help=helptext); s.add_argument('value', nargs='*'); s.add_argument('--quote')
         if key == 'shape':
             s.add_argument('--video', choices=['horizontal', 'vertical']); s.add_argument('--fps', type=int)
+        if key == 'icons':
+            s.add_argument('--anyway', action='store_true', help='after the server said what the change reopens and the operator said "Change it anyway"')
         if key == 'font':   # design/218
             s.add_argument('--sample', action='store_true', help='save the picture of the offered fonts to show before the question')
         s.set_defaults(fn=cmd_film, key='motion' if key == 'motion-style' else key)

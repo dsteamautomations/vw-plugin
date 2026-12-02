@@ -46,9 +46,12 @@ def _windows_entries():
     return out
 
 
-def _mac_plist():
-    p = Path('/Applications/DaVinci Resolve/DaVinci Resolve.app/Contents/Info.plist')
-    if not p.exists():
+MAC_APPS = ('/Applications/DaVinci Resolve/DaVinci Resolve.app', '/Applications/DaVinci Resolve Studio.app', '/Applications/DaVinci Resolve.app')   # the usual install, then the App Store's two names (review of 2 Dec 2026; not tried on a Mac)
+
+
+def _mac_plist(apps=MAC_APPS):
+    p = next((Path(a) / 'Contents' / 'Info.plist' for a in apps if (Path(a) / 'Contents' / 'Info.plist').exists()), None)
+    if not p:
         return None
     import plistlib
     with p.open('rb') as f:
@@ -61,8 +64,8 @@ def _short(version):
 
 
 def find_resolve(system=None, entries=None, plist=None):
-    """{'found', 'version', 'edition'}: edition is 'studio' or 'free'. Windows reads the installed programs; Mac the app's Info.plist.
-    'free' means only that the name does not say Studio (VW-25, 1 Dec 2026: a paid Resolve installed under the plain name): nothing is decided
+    """{'found', 'version', 'edition'}: edition is 'studio' or 'not named'. Windows reads the installed programs; Mac the app's Info.plist.
+    'not named' means only that the installed name does not say Studio (until 2 Dec 2026 this value was 'free', and the assistant read it out as the free edition) (VW-25, 1 Dec 2026: a paid Resolve installed under the plain name): nothing is decided
     by it any more, `vw delivery open` tries the import by itself either way."""
     system = system or platform.system()
     none = {'found': False, 'version': None, 'edition': None}
@@ -72,13 +75,13 @@ def find_resolve(system=None, entries=None, plist=None):
         if not hits:
             return none
         name, version = sorted(hits, key=lambda x: 'studio' in x[0].lower(), reverse=True)[0]   # Studio wins when both are listed
-        return {'found': True, 'version': _short(version), 'edition': 'studio' if 'studio' in name.lower() else 'free'}
+        return {'found': True, 'version': _short(version), 'edition': 'studio' if 'studio' in name.lower() else 'not named'}
     if system == 'Darwin':
         plist = _mac_plist() if plist is None else plist
         if not plist:
             return none
         label = (str(plist.get('CFBundleName') or '') + ' ' + str(plist.get('CFBundleIdentifier') or '')).lower()
-        return {'found': True, 'version': _short(plist.get('CFBundleShortVersionString')), 'edition': 'studio' if 'studio' in label else 'free'}
+        return {'found': True, 'version': _short(plist.get('CFBundleShortVersionString')), 'edition': 'studio' if 'studio' in label else 'not named'}
     return none
 
 
@@ -107,8 +110,8 @@ def check_words(resolve, needed, free):
     sizes = f'{needed / GB:.1f} GB needed, {free / GB:.0f} GB free.'
     if needed > free:
         return f'{head} Not enough disk space: {sizes[:-1]}. Free some space, then press the button again.'
-    if resolve.get('edition') == 'free':
-        return f'{head} Its name does not say Studio: `vw delivery open` tries the import by itself, and gives one import step by hand if Resolve refuses. {sizes}'
+    if resolve.get('edition') != 'studio':
+        return f'{head} `vw delivery open` imports the timeline by itself, and gives the steps by hand if Resolve refuses. {sizes}'
     return f'{head} {sizes}'
 
 
@@ -226,11 +229,11 @@ def try_route_text(camera):
     """VW-25, 1 Dec 2026: what follows a download when the program's name does not say Studio. The tool tries; nobody guesses the edition."""
     cmd = '`vw delivery open --originals "<folder>"`' if camera else '`vw delivery open`'
     return (f"Next: {cmd}, with Resolve running and external scripting on (Preferences > System > General > External scripting using: Local). "
-            'The paid Resolve (Studio) then imports the timeline by itself and checks it; when Resolve refuses, the command gives the three hand steps.')
+            'Resolve then imports the timeline by itself and checks it; when Resolve refuses, the command gives the three hand steps.')
 
 
 def free_route_text(code):
-    return (f"Free Resolve: three steps. 1. Open DaVinci Resolve and make a new project. 2. File > Import > Timeline, and pick Timeline/{code}.fcpxml in runs/{code}/edit/. "
+    return (f"By hand, three steps. 1. Open DaVinci Resolve and make a new project. 2. File > Import > Timeline, and pick Timeline/{code}.fcpxml in runs/{code}/edit/. "
             f"3. Play the start, the middle and the end next to Approved-film.mp4 (also in that folder) and confirm they match. Then `vw delivery confirm --quote \"<the operator's words>\"`.")
 
 
@@ -398,7 +401,7 @@ def compare(cuts, events, narration_pieces):
     for lane, got, want in plan:
         for i, (g, w) in enumerate(zip(got, want), 1):
             for k in ('file', 'record_in', 'record_out', 'source_in', 'source_out'):
-                if (not g['file'].replace('\\', '/').endswith(w['file'])) if k == 'file' else g.get(k) != w[k]:
+                if (g['file'].replace('\\', '/').rsplit('/', 1)[-1] != w['file'].rsplit('/', 1)[-1]) if k == 'file' else g.get(k) != w[k]:   # by the file's name: a relinked original lies in another folder (review of 2 Dec 2026; before: the whole path's end)
                     out.append({'cut': i if lane == 1 else f'voiceover {i}', 'file': w['file'], 'field': k, 'timeline': g.get(k), 'plan': w[k]})
         if len(got) != len(want):
             out.append({'cut': None, 'file': 'voiceover' if lane == -1 else 'video', 'field': 'count', 'timeline': len(got), 'plan': len(want)})

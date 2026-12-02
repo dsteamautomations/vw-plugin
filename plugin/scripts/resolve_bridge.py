@@ -74,28 +74,98 @@ class FakeAdapter:
         return self.cuts
 
 
+NOT_READY = ('Resolve is not ready to answer: it may still be starting, a dialog may be open, or it may show the Project Manager. '
+             'Open any project to the Edit page, close every dialog, then run the step again.')
+
+
+def _ask(obj, method, *args):
+    """One call to Resolve. A Resolve that is starting or shows a dialog hands out no function: said in plain words (VW-26, 2 Dec 2026:
+    the operator read "'NoneType' object is not callable")."""
+    fn = getattr(obj, method, None) if obj is not None else None
+    if not callable(fn):
+        raise SystemExit(NOT_READY)
+    return fn(*args)
+
+
+def open_project(pm, name):
+    """The Resolve project the film is imported into: (project, its name). The open project is saved first, since Resolve does not leave unsaved work
+    for another project. A project of the film's name that is open is never imported into (it may hold the editor's own work): the next free name
+    beside it is used, `VW-26 2` to `VW-26 9`. (Until 2 Dec 2026: load or create by the film's name only, and stop: an open project of that name
+    refused the whole step.)"""
+    current = _ask(pm, 'GetCurrentProject')
+    if current:
+        _ask(pm, 'SaveProject')   # a save that fails is not a reason to stop: Resolve then refuses below, by name
+    names = [name] + [f'{name} {n}' for n in range(2, 10)]
+    for n in names:
+        p = _ask(pm, 'LoadProject', n) or _ask(pm, 'CreateProject', n)
+        if p:
+            return p, n
+    raise SystemExit(f"Resolve could not open or make a project for this film: {', '.join(names)} are all taken or open. "
+                     'In Resolve, save and close the open project (Project Manager), then run the step again.')
+
+
+def plain(exc):
+    """What went wrong, in words an operator can act on; never a raw internal error."""
+    if isinstance(exc, SystemExit):
+        return str(exc)
+    if isinstance(exc, ImportError):
+        return ("Resolve's scripting files were not found or could not be loaded on this computer"
+                + (f' ({exc})' if str(exc) else '') + '. Is DaVinci Resolve installed here? When it is installed in another place, '
+                'set RESOLVE_SCRIPT_API to its Developer/Scripting folder and run the step again.')
+    if isinstance(exc, (TypeError, AttributeError)) and 'NoneType' in str(exc):
+        return NOT_READY
+    return f'Resolve gave an error ({exc}).'
+
+
+class AfterImport(SystemExit):
+    """The timeline is in Resolve; a step after the import (the export of the timeline file, the readback) did not finish. Review of 2 Dec 2026:
+    this was said as "Resolve did not take the import", with the steps to import by hand, into a second project."""
+    def __init__(self, cause, project):
+        super().__init__(plain(cause))
+        self.project = project
+
+
+def module_folders(env=None):
+    """Where Resolve's scripting module may be: the place the operator named, the usual installs, and the App Store installs on a Mac (not tried on one)."""
+    env = os.environ if env is None else env
+    return ([env['RESOLVE_SCRIPT_API'].rstrip('/\\') + '/Modules'] if env.get('RESOLVE_SCRIPT_API') else []) + [
+        '/Library/Application Support/Blackmagic Design/DaVinci Resolve/Developer/Scripting/Modules',
+        '/Applications/DaVinci Resolve Studio.app/Contents/Resources/Developer/Scripting/Modules',
+        '/Applications/DaVinci Resolve.app/Contents/Resources/Developer/Scripting/Modules',
+        'C:/ProgramData/Blackmagic Design/DaVinci Resolve/Support/Developer/Scripting/Modules']
+
+
+def refused(exc, code):
+    """The whole answer when Resolve did not take the import: the reason, what to check, and the steps by hand. Nothing here guesses the edition
+    (SK, 2 Dec 2026: the team's Resolve is the paid one; the tool kept saying "free")."""
+    import handoff
+    if isinstance(exc, AfterImport):
+        return (f'The timeline is in Resolve, in the project `{exc.project}`, but the check after the import did not finish. {exc} Do not import it again. '
+                'In Resolve, play the start, the middle and the end of the timeline next to Approved-film.mp4 (in the edit folder). '
+                'If they match, run `vw delivery confirm --quote "<their words>"`. If they do not match, stop and tell the builder what differs.')
+    return (f'Resolve did not take the import by scripting. {plain(exc)} Check that Resolve is running with external scripting on '
+            f'(Preferences > System > General > External scripting using: Local). {handoff.free_route_text(code)}')
+
+
 class ResolveAdapter:
     def __init__(self):
         try:
             import DaVinciResolveScript as dvr
         except ImportError:
-            candidates = ['/Library/Application Support/Blackmagic Design/DaVinci Resolve/Developer/Scripting/Modules', 'C:/ProgramData/Blackmagic Design/DaVinci Resolve/Support/Developer/Scripting/Modules']
-            for c in candidates:
+            for c in module_folders():
                 if Path(c).exists():
                     sys.path.append(c)
             import DaVinciResolveScript as dvr
         self.resolve = dvr.scriptapp('Resolve')
         if not self.resolve:
             raise SystemExit('Resolve is not running or scripting is disabled (Preferences > System > General > External scripting: Local).')
-        self.pm = self.resolve.GetProjectManager()
+        self.pm = _ask(self.resolve, 'GetProjectManager')
 
     def check(self):
         return {'resolve': 'live', 'version': self.resolve.GetVersionString(), 'scripting': True, 'product': self.resolve.GetProductName()}
 
     def project(self, name, timeline):
-        p = self.pm.LoadProject(name) or self.pm.CreateProject(name)
-        if not p:
-            raise SystemExit(f'Could not open or create project {name}.')
+        p, self.project_name = open_project(self.pm, name)
         for k, v in (('timelineFrameRate', str(timeline['fps'])), ('timelineResolutionWidth', str(timeline['width'])), ('timelineResolutionHeight', str(timeline['height']))):
             p.SetSetting(k, v)
         self.p, self.mp = p, p.GetMediaPool()
@@ -148,7 +218,8 @@ class ResolveAdapter:
         return out
 
     def export_project(self, path):
-        self.pm.ExportProject(self.p.GetName(), str(path))
+        if not self.pm.ExportProject(self.p.GetName(), str(path)):   # review of 2 Dec 2026: the result was not read, and success claimed the file
+            return None
         return path
 
     def import_timeline(self, path, name):   # design/107 slice 3
@@ -220,12 +291,16 @@ def studio_import(adapter, edit_dir, manifest, code, timeline=None):
     edit_dir = Path(edit_dir)
     adapter.project(code, manifest['timeline'])
     adapter.import_timeline(Path(timeline) if timeline else edit_dir / 'Timeline' / f'{code}.fcpxml', code)   # design/115 H4: the relinked timeline when the originals were checked
-    drt = adapter.export_drt(edit_dir / 'Timeline' / f'{code}.drt')
-    drp = adapter.export_project(edit_dir / 'Timeline' / f'{code}.drp')
-    cuts = adapter.readback()
+    try:   # from here the timeline is in Resolve: a failure is said as that, never as an import that was not taken
+        drt = adapter.export_drt(edit_dir / 'Timeline' / f'{code}.drt')
+        drp = adapter.export_project(edit_dir / 'Timeline' / f'{code}.drp')
+        cuts = adapter.readback()
+        checked = adapter.check()
+    except (SystemExit, Exception) as exc:
+        raise AfterImport(exc, getattr(adapter, 'project_name', code))
     differences = handoff.compare(cuts, manifest.get('resolve_events') or [], manifest.get('narration_pieces') or [])
     return {'timeline': code, 'events': len(manifest.get('resolve_events') or []), 'readback_events': len([c for c in cuts if c['lane'] == 1]), 'differences': differences,
-            'drt_verified': not differences, 'drt': str(drt), 'drp': str(drp), 'check': adapter.check()}
+            'drt_verified': not differences, 'drt': str(drt), 'drp': str(drp) if drp else None, 'check': checked, 'project': getattr(adapter, 'project_name', code)}
 
 
 def adapter():
